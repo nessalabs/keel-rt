@@ -1,5 +1,23 @@
 # Changelog
 
+## Schedules a host keeps itself (`schedule/alarms`)
+
+`keel-rt-schedule` gives its two halves on their own. [`When`] is a cron in a
+timezone or one instant, and says the next due instant. [`Alarms`] holds one
+deadline per key, waits for the earliest, and takes changes while it waits; one
+that is already past is due at once. [`Schedule`] is built from both.
+`ScheduleSpec::when` takes a one-time start; `cron_expr()` and `timezone()` are
+`None` for it. A wait is looked at again every 30 s, so a computer that slept is
+late by no more than that.
+
+Fixed: when the clocks went back, an interval such as `*/10 * * * *` had no start
+for an hour, and a tick inside the repeated hour gave a next instant in the past
+(croner 2). With croner 5 an interval goes on through both copies of the hour, and
+a time of day starts once. An interval now skips the hour that is missing in
+spring instead of starting at its end
+(`an_interval_has_no_hole_and_no_double_where_the_clock_changes`,
+`a_daily_time_is_once_a_day_where_the_clock_changes`).
+
 ## Custom node types (`sdk/custom-nodes`)
 
 Agent authors implement [`Executor`] (or `register_fn`), register on the

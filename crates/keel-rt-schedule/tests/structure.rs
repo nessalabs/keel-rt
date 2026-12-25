@@ -73,15 +73,23 @@ fn schedule_src_has_no_http_sqlite_or_hitl() {
 
 #[test]
 fn spec_has_no_sleep_or_ready_t() {
-    let spec = fs::read_to_string(crate_src().join("spec.rs")).unwrap();
-    assert!(!spec.contains("sleep"), "spec.rs must not sleep");
-    assert!(!spec.contains("wait_until"), "wait lives in runner.rs");
-    assert!(!spec.contains("runnable_at"), "must not write Ready{{T}}");
-    assert!(!spec.contains("CREATE TABLE"), "no timer / schedule table");
+    for name in ["spec.rs", "when.rs"] {
+        let spec = fs::read_to_string(crate_src().join(name)).unwrap();
+        assert!(!spec.contains("sleep"), "{name} must not sleep");
+        assert!(!spec.contains("wait_until"), "wait lives in alarms.rs");
+        assert!(!spec.contains("runnable_at"), "must not write Ready{{T}}");
+        assert!(!spec.contains("CREATE TABLE"), "no timer / schedule table");
+    }
+    let alarms = fs::read_to_string(crate_src().join("alarms.rs")).unwrap();
+    assert_eq!(
+        alarms.matches("clock.wait_until").count(),
+        1,
+        "the one wait is Clock::wait_until"
+    );
     let runner = fs::read_to_string(crate_src().join("runner.rs")).unwrap();
     assert!(
-        runner.contains("clock.wait_until"),
-        "drive must wait with Clock::wait_until"
+        !runner.contains("wait_until") && runner.contains("alarms.next()"),
+        "drive waits on Alarms, not beside it"
     );
     assert!(!runner.contains("CREATE TABLE"));
 }
@@ -121,9 +129,9 @@ fn required_schedule_tests_exist() {
     }
 }
 
-/// The crate is spec.rs + runner.rs. No second workflow engine.
+/// When, what, the wait, and the loop. No second workflow engine.
 #[test]
-fn crate_is_spec_and_runner_only() {
+fn crate_is_when_alarms_spec_and_runner_only() {
     let src = crate_src();
     let mut files = Vec::new();
     for e in fs::read_dir(&src).unwrap() {
@@ -132,17 +140,22 @@ fn crate_is_spec_and_runner_only() {
         files.push(p.file_name().unwrap().to_string_lossy().into_owned());
     }
     files.sort();
-    assert_eq!(files, vec!["lib.rs", "runner.rs", "spec.rs"]);
+    assert_eq!(
+        files,
+        vec!["alarms.rs", "lib.rs", "runner.rs", "spec.rs", "when.rs"]
+    );
 }
 
 #[test]
 fn public_types_are_exactly_the_ticker() {
     let lib = fs::read_to_string(crate_src().join("lib.rs")).unwrap();
     assert!(lib.contains("pub use runner::{RunningSchedule, Schedule, ScheduleBuilder}"));
-    assert!(lib.contains("pub use spec::{ScheduleSpec, SpecError}"));
+    assert!(lib.contains("pub use alarms::Alarms"));
+    assert!(lib.contains("pub use spec::ScheduleSpec"));
+    assert!(lib.contains("pub use when::{SpecError, When}"));
     let mut structs = Vec::new();
     let mut enums = Vec::new();
-    for name in ["lib.rs", "runner.rs", "spec.rs"] {
+    for name in ["lib.rs", "alarms.rs", "runner.rs", "spec.rs", "when.rs"] {
         let s = fs::read_to_string(crate_src().join(name)).unwrap();
         for line in s.lines() {
             let t = line.trim();
@@ -159,10 +172,12 @@ fn public_types_are_exactly_the_ticker() {
     assert_eq!(
         structs,
         vec![
+            "Alarms<K>",
             "RunningSchedule",
             "Schedule",
             "ScheduleBuilder",
-            "ScheduleSpec"
+            "ScheduleSpec",
+            "When(Kind);"
         ]
     );
     assert_eq!(enums, vec!["SpecError"]);
@@ -210,11 +225,12 @@ fn src_has_no_second_engine_or_schedule_state() {
 }
 
 #[test]
-fn runner_is_one_drive_loop_with_a_heap() {
+fn runner_is_one_drive_loop_over_ordered_alarms() {
     let runner = fs::read_to_string(crate_src().join("runner.rs")).unwrap();
+    let alarms = fs::read_to_string(crate_src().join("alarms.rs")).unwrap();
     assert!(
-        runner.contains("BinaryHeap"),
-        "100k armed specs need a next-T heap, not a linear min() each tick"
+        alarms.contains("BTreeSet<(Timestamp, K)>"),
+        "100k armed specs need a next-T order, not a linear min() each tick"
     );
     assert!(
         runner.matches("async fn drive").count() == 1,
@@ -235,7 +251,7 @@ fn runner_is_one_drive_loop_with_a_heap() {
     assert!(spec_lines <= 180, "spec.rs is {spec_lines} lines");
     assert!(
         !runner.contains("struct Armed"),
-        "heap entries are (T, index); do not store a spec per heap node"
+        "armed entries are (T, index); do not store a spec per entry"
     );
 }
 
@@ -253,6 +269,8 @@ fn architecture_mermaid_names_schedule_crate() {
     assert!(arch.contains("```mermaid"), "ARCHITECTURE missing mermaid");
     for name in [
         "keel-rt-schedule",
+        "Alarms",
+        "When",
         "ScheduleSpec",
         "SpecError",
         "ScheduleBuilder",
@@ -294,7 +312,6 @@ fn runner_has_no_persist_emit_or_node_ready() {
         !runner.contains("fn wait_until"),
         "WallClock must use Clock default wait_until (sleep), not override it"
     );
-    assert!(runner.contains("clock.wait_until"));
 }
 
 #[test]
