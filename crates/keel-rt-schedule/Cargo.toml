@@ -10,7 +10,7 @@ publish = false
 [dependencies]
 chrono = { version = "0.4.39", default-features = false, features = ["clock", "std"] }
 chrono-tz = "0.10"
-croner = "2.1"
+croner = "5.1"
 keel-rt = { path = "../.." }
 thiserror = "2.0.9"
 async-trait = "0.1"

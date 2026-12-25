@@ -249,19 +249,36 @@ classDiagram
   KeelClient --> TokenBody : POST /reject
 ```
 
-`keel-rt-schedule` is `ScheduleSpec` → `next_after` → `Clock::wait_until` →
-`Runtime::start` → arm next. Drop `RunningSchedule` stops further starts.
-The kernel does not depend on this crate.
+`keel-rt-schedule` is two halves and a loop. `When` (a cron in a timezone, or one
+instant) says the next due instant after a given one. `Alarms` holds one deadline
+per key and waits for the earliest; deadlines can be set and cleared while it
+waits, and one that is already past is due at once. `Schedule` is both and
+`Runtime::start`: due → start → arm next. Drop `RunningSchedule` stops further
+starts. The kernel does not depend on this crate.
+
+A host that keeps schedules in its own store uses `When` and `Alarms` without
+`Schedule`: it stores the next due instant, sets it again at startup, and decides
+itself what a due key does.
 
 ```mermaid
 classDiagram
+  class When {
+    +cron(expr, tz) When
+    +at(Timestamp) When
+    +next_after(now) Timestamp
+  }
+  class Alarms {
+    +set(key, at)
+    +clear(key) bool
+    +next() key, at
+  }
   class ScheduleSpec {
-    cron 5-field
-    tz IANA
+    when When
     definition Arc
     +next_after(now) Timestamp
   }
   class SpecError
+  When --> SpecError
   class Schedule {
     +builder(Runtime) ScheduleBuilder
     +run() RunningSchedule
@@ -274,6 +291,8 @@ classDiagram
     +start(WorkflowDefinition) Handle
   }
   Schedule --> ScheduleSpec
+  Schedule --> Alarms : one wait
+  ScheduleSpec --> When
   Schedule --> ScheduleBuilder
   Schedule --> RunningSchedule
   Schedule --> Runtime : start each fire

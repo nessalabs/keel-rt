@@ -1,11 +1,10 @@
-//! Drive loop: `Clock::wait_until` then `Runtime::start`. Not the kernel scheduler.
+//! Drive loop: [`Alarms::next`] then `Runtime::start`. Not the kernel scheduler.
 //!
-//! One loop + a next-T min-heap. Not per-spec tasks. Not a second workflow engine.
+//! One loop over one [`Alarms`]. Not per-spec tasks. Not a second workflow engine.
 
+use crate::alarms::Alarms;
 use crate::spec::ScheduleSpec;
 use keel_rt::{Clock, Runtime, Timestamp};
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::{AbortHandle, JoinHandle};
@@ -40,7 +39,7 @@ impl Schedule {
 
     /// Spawn the drive. Drop the returned runner to stop further starts.
     /// In-flight executions are not cancelled. A clock that never reaches the
-    /// armed T stays in `wait_until`; Drop is the only hang-bound.
+    /// armed T is waited for without end; Drop is the only hang-bound.
     pub fn run(self) -> RunningSchedule {
         let drive = tokio::spawn(drive(
             self.runtime,
@@ -74,7 +73,7 @@ impl ScheduleBuilder {
     /// Cap `Runtime::start` calls per wake. Default is 64. Runtime concurrency
     /// is per execution, not across starts — an unbounded wake of 100k due
     /// specs is 100k live drives. Remaining due jobs after a cap still fire
-    /// on the next loop (`wait_until` of a due T returns immediately).
+    /// after a yield (a due alarm returns immediately).
     /// Fires are not dropped. Pass `usize::MAX` for an unbounded burst.
     pub fn max_starts_per_wake(mut self, n: usize) -> Self {
         self.max_starts_per_wake = n.max(1);
@@ -109,68 +108,33 @@ async fn drive(
     jobs: Vec<ScheduleSpec>,
     max_starts_per_wake: usize,
 ) {
+    let alarms = Alarms::new(clock.clone());
     let now = clock.now();
-    let mut specs: Vec<ScheduleSpec> = Vec::new();
-    let mut nexts: Vec<Timestamp> = Vec::new();
-    for spec in jobs {
+    for (i, spec) in jobs.iter().enumerate() {
         if let Some(next) = spec.next_after(now) {
-            specs.push(spec);
-            nexts.push(next);
+            alarms.set(i, next);
         }
     }
-    let mut heap: BinaryHeap<Reverse<(Timestamp, usize)>> = BinaryHeap::with_capacity(specs.len());
-    for (i, &t) in nexts.iter().enumerate() {
-        heap.push(Reverse((t, i)));
-    }
-    loop {
-        let when = loop {
-            let Some(Reverse((t, i))) = heap.peek().copied() else {
-                return;
-            };
-            // Stale, or a job whose next_after is gone (MAX): drop that
-            // entry. Do not retire the whole ticker — a sibling may still
-            // have a real T.
-            if nexts[i] != t || t == Timestamp::MAX {
-                heap.pop();
-                continue;
-            }
-            break t;
-        };
-        clock.wait_until(when).await;
-        let now = clock.now();
-        let mut started = 0usize;
-        while started < max_starts_per_wake {
-            let Some(Reverse((t, i))) = heap.peek().copied() else {
-                break;
-            };
-            if nexts[i] != t {
-                heap.pop();
-                continue;
-            }
-            if t > now {
-                break;
-            }
-            heap.pop();
-            // Catch-up=1: one start, then next from now (not each missed slot).
-            // Drop handle cancels (kernel). wait() consumes so the fire
-            // lives; a detached task-per-start is not a second engine.
-            if let Ok(handle) = runtime.start(specs[i].definition().clone()) {
-                tokio::spawn(async move {
-                    handle.wait().await;
-                });
-            }
-            let next = specs[i].next_after(now).unwrap_or(Timestamp::MAX);
-            nexts[i] = next;
-            if next != Timestamp::MAX {
-                heap.push(Reverse((next, i)));
-            }
-            started += 1;
+    let mut started = 0usize;
+    while !alarms.is_empty() {
+        let (i, at) = alarms.next().await;
+        // Drop handle cancels (kernel). wait() consumes so the fire
+        // lives; a detached task-per-start is not a second engine.
+        if let Ok(handle) = runtime.start(jobs[i].definition().clone()) {
+            tokio::spawn(async move {
+                handle.wait().await;
+            });
+        }
+        // Catch-up=1: one start, then next from now (not each missed slot).
+        if let Some(next) = jobs[i].next_after(clock.now().max(at)) {
+            alarms.set(i, next);
         }
         // A jump can make every spec due at `now`. Yield so started
-        // drives can finish before the next due batch (wait_until of a
-        // past T returns immediately). This is not a live-execution
-        // supervisor and does not drop remaining fires.
+        // drives can finish before the next due batch. This is not a
+        // live-execution supervisor and does not drop remaining fires.
+        started += 1;
         if started == max_starts_per_wake {
+            started = 0;
             tokio::task::yield_now().await;
         }
     }
